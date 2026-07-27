@@ -74,9 +74,9 @@ int64_t FIFOScheduler::lastScheduleTime() {
 bool FIFOScheduler::checkInputLength(const GenerateStreamPtr& stream) {
     if (stream->inputLength() > cache_manager_->maxAvailableTokensNum()) {
         stream->reportError(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN,
-                            autil::StringUtil::formatString("input len " + std::to_string(stream->inputLength())
-                                                            + " is greater than kv cache max available tokens num "
-                                                            + std::to_string(cache_manager_->maxAvailableTokensNum())));
+                            "input len " + std::to_string(stream->inputLength())
+                                + " is greater than kv cache max available tokens num "
+                                + std::to_string(cache_manager_->maxAvailableTokensNum()));
         return false;  // Input length exceeds max available tokens
     }
     return true;

@@ -1,8 +1,21 @@
+import logging
+import os
 from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.environ.get(name, "1" if default else "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+_BF16_SILU_ROUND = _env_flag("RTP_LLM_BF16_SILU_ROUND")
+logging.getLogger(__name__).info("RTP_LLM_BF16_SILU_ROUND=%d", _BF16_SILU_ROUND)
 
 
 @triton.jit
@@ -14,6 +27,7 @@ def _silu_and_mul_kernel(
     # Row strides for jumping between batches
     input_row_stride: tl.int32,
     output_row_stride: tl.int32,
+    ROUND_BEFORE_MUL: tl.constexpr,
     # Meta-parameter for tuning
     BLOCK_SIZE_N: tl.constexpr,
 ):
@@ -33,14 +47,19 @@ def _silu_and_mul_kernel(
     gate = tl.load(gate_ptrs, mask=mask)
     value = tl.load(value_ptrs, mask=mask)
 
-    silu_gate = gate * tl.sigmoid(gate.to(tl.float32))
+    gate_fp32 = gate.to(tl.float32)
+    silu_gate = gate_fp32 * tl.sigmoid(gate_fp32)
+    if ROUND_BEFORE_MUL:
+        silu_gate = silu_gate.to(input_ptr.dtype.element_ty)
     output = silu_gate * value
 
     tl.store(output_ptrs, output, mask=mask)
 
 
 def silu_and_mul(
-    output_tensor: torch.Tensor, input_tensor: torch.Tensor
+    output_tensor: torch.Tensor,
+    input_tensor: torch.Tensor,
+    round_before_mul: bool | None = None,
 ) -> torch.Tensor:
     """
     Computes SiLU(gate) * value in a fused Triton kernel.
@@ -55,6 +74,8 @@ def silu_and_mul(
 
     # Heuristic for block size
     BLOCK_SIZE_N = 1024 if N > 1024 else triton.next_power_of_2(N)
+    if round_before_mul is None:
+        round_before_mul = _BF16_SILU_ROUND
 
     _silu_and_mul_kernel[grid](
         output_tensor,
@@ -62,6 +83,7 @@ def silu_and_mul(
         N,
         input_tensor.stride(0),
         output_tensor.stride(0),
+        ROUND_BEFORE_MUL=round_before_mul,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
     )
     return output_tensor

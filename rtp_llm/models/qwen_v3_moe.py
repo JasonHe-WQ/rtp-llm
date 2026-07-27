@@ -1,10 +1,16 @@
+import json
+import os
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig, MoeWeight
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
-from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
+from rtp_llm.model_loader.weight_module import (
+    AtomicWeight,
+    CompositeWeight,
+    WeightModule,
+)
 from rtp_llm.models.qwen_v2 import QWenV2, QWenV2Weight
 from rtp_llm.models.qwen_v2_moe import Qwen2Moe, QWenV2MoeWeight
 from rtp_llm.utils.model_weight import (
@@ -125,6 +131,116 @@ class Qwen3Moe(Qwen2Moe):
         return self.py_model
 
 
+_OMNI_THINKER_PREFIX = "thinker."
+
+
+def _configure_omni_rope(config: ModelConfig, thinker_config: dict) -> None:
+    rope_scaling = thinker_config.get("rope_scaling") or {}
+    mrope_section = rope_scaling.get("mrope_section")
+    if mrope_section is None:
+        return
+
+    if len(mrope_section) != 3 or any(
+        not isinstance(section, int) or section <= 0 for section in mrope_section
+    ):
+        raise ValueError(
+            f"mrope_section must contain three positive pair counts, got {mrope_section}"
+        )
+    if not rope_scaling.get(
+        "mrope_interleaved", rope_scaling.get("interleaved", False)
+    ):
+        raise ValueError("Qwen3-Omni requires interleaved M-RoPE sections")
+
+    head_dim = config.attn_config.size_per_head
+    rotary_dim = 2 * sum(mrope_section)
+    if rotary_dim > head_dim:
+        raise ValueError(
+            f"M-RoPE rotary_dim ({rotary_dim}) exceeds head_dim ({head_dim})"
+        )
+
+    partial_rotary_factor = thinker_config.get("partial_rotary_factor")
+    if partial_rotary_factor is not None:
+        configured_dim = int(head_dim * float(partial_rotary_factor))
+        if configured_dim != rotary_dim:
+            raise ValueError(
+                "partial_rotary_factor and mrope_section describe different rotary "
+                f"dimensions: {configured_dim} != {rotary_dim}"
+            )
+
+    config.partial_rotary_factor = rotary_dim / head_dim
+    rope_config = config.attn_config.rope_config
+    rope_config.style = 7
+    rope_config.dim = rotary_dim
+    rope_config.index_factor = len(mrope_section)
+    rope_config.mrope_dim1, rope_config.mrope_dim2, rope_config.mrope_dim3 = (
+        mrope_section
+    )
+
+
+def _prefix_omni_thinker_weights(weight: WeightModule) -> None:
+    weights = getattr(weight, "weights", None)
+    if weights:
+        for ckpt_weight in weights:
+            if not ckpt_weight.name.startswith(_OMNI_THINKER_PREFIX):
+                ckpt_weight.name = _OMNI_THINKER_PREFIX + ckpt_weight.name
+    if isinstance(weight, CompositeWeight):
+        for sub_weight in weight.sub_weights.values():
+            _prefix_omni_thinker_weights(sub_weight)
+
+
+class QWen3OmniMoeWeight(QWenV3MoeWeight):
+    def _get_weight_info(self):
+        # Qwen3-Omni thinker uses standard Qwen3 RMSNorm weights. Keep the
+        # inherited identity transforms; only rewrite checkpoint names.
+        info = super()._get_weight_info()
+        for weight in info.weights:
+            _prefix_omni_thinker_weights(weight)
+        for layer_weights in info.layer_weights:
+            if isinstance(layer_weights, list):
+                for weight in layer_weights:
+                    _prefix_omni_thinker_weights(weight)
+            else:
+                _prefix_omni_thinker_weights(layer_weights)
+        return info
+
+
+class Qwen3OmniMoe(Qwen3Moe):
+    """Text thinker from a Qwen3-Omni MoE checkpoint."""
+
+    @staticmethod
+    def get_weight_cls():
+        return QWen3OmniMoeWeight
+
+    @classmethod
+    def _create_config(cls, ckpt_path: str):
+        config_path = os.path.join(ckpt_path, "config.json")
+        with open(config_path, encoding="utf-8") as reader:
+            omni_config = json.load(reader)
+
+        thinker_config = omni_config["thinker_config"]["text_config"]
+        config = ModelConfig()
+        config.ckpt_path = ckpt_path
+        config.max_seq_len = thinker_config.get("max_position_embeddings", 8192)
+        config.attn_config.rope_config.style = 1
+        config.has_pre_decoder_layernorm = False
+        config.special_tokens.bos_token_id = -1
+        config.special_tokens.eos_token_id = omni_config.get(
+            "im_end_token_id", 151645
+        )
+        config.special_tokens.stop_words_id_list = [
+            [omni_config.get("im_end_token_id", 151645)],
+            [omni_config.get("im_start_token_id", 151644)],
+        ]
+
+        QWenV2._from_config_json(config, thinker_config)
+        Qwen2Moe.load_moe_config(config, thinker_config)
+        _configure_omni_rope(config, thinker_config)
+        config.config_dtype = omni_config.get("dtype", config.config_dtype)
+        config.qk_norm = thinker_config.get("use_qk_norm", True)
+        config.moe_style = 1
+        return config
+
+
 class Qwen3MoeEagle3Weight(QWenV2Weight):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -188,5 +304,10 @@ class Qwen3MoeEagle3(QWenV2):
 
 
 register_model("qwen_3_moe", Qwen3Moe, ["Qwen3MoeForCausalLM"])
+register_model(
+    "qwen3_omni_moe",
+    Qwen3OmniMoe,
+    ["Qwen3OmniMoeForConditionalGeneration"],
+)
 register_model("qwen_3_moe_eagle3", Qwen3MoeEagle3, ["Qwen3MoeForCausalLMEagle"])
 register_model("qwen3_coder_moe", Qwen3Moe, [])

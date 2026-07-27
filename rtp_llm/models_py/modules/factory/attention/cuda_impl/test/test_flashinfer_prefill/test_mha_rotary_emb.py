@@ -16,7 +16,7 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.flashinfer_rotary_emb
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.kv_cache_write_op import (
     KVCacheWriteOp,
 )
-from rtp_llm.ops import AttentionConfigs, RopeStyle
+from rtp_llm.ops import AttentionConfigs, RopeStyle, get_rope_cache_once
 from rtp_llm.ops.compute_ops import (
     FusedRopeKVCachePrefillOpQOut,
     LayerKVCache,
@@ -198,6 +198,46 @@ class TestMhaRotaryEmbeddingOp(unittest.TestCase):
             # If device initialization fails, some tests may still work
             print(f"Warning: Failed to initialize device: {e}")
             self.device_initialized = False
+
+    def test_bf16_mrope_cache_rounding(self):
+        attn_config = create_test_attn_config(
+            size_per_head=128,
+            max_seq_len=2048,
+            dtype=torch.bfloat16,
+        )
+        attn_config.rope_config.style = RopeStyle.Mrope
+        attn_config.rope_config.index_factor = 3
+        attn_config.rope_config.mrope_dim1 = 24
+        attn_config.rope_config.mrope_dim2 = 20
+        attn_config.rope_config.mrope_dim3 = 20
+
+        raw_cache = get_rope_cache_once(
+            attn_config.rope_config,
+            2049,
+            is_cuda=True,
+            interleave=False,
+        ).data
+        rope_op = MhaRotaryEmbeddingOp(attn_config, round_mrope_cache=True)
+        rounded_cache = rope_op.cos_sin_cache
+        high_precision_cache = MhaRotaryEmbeddingOp(
+            attn_config, round_mrope_cache=False
+        ).cos_sin_cache
+
+        self.assertIsNotNone(rounded_cache)
+        self.assertEqual(rounded_cache.dtype, torch.float32)
+        torch.testing.assert_close(
+            rounded_cache,
+            raw_cache.to(torch.bfloat16).to(torch.float32),
+            rtol=0,
+            atol=0,
+        )
+        self.assertGreater(torch.count_nonzero(raw_cache != rounded_cache).item(), 0)
+        torch.testing.assert_close(
+            high_precision_cache,
+            raw_cache,
+            rtol=0,
+            atol=0,
+        )
 
     def test_fused_rope_vs_mha_rope(self):
         """Compare FusedRopeKVCachePrefillOpQOut (C++) vs MhaRotaryEmbeddingOp (Python)"""

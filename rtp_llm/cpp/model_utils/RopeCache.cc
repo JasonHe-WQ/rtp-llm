@@ -90,6 +90,7 @@ torch::Tensor getRopeCache(const RopeConfig& rope_config, const int max_position
 
     switch (rope_config.style) {
         case RopeStyle::Base:
+        case RopeStyle::Mrope:
             rope_cache =
                 genBaseCache(rope_config.dim, rope_config.base, rope_config.scale, max_position_embeddings, interleave);
             break;
@@ -143,7 +144,8 @@ RopeCache getRopeCacheOnce(const RopeConfig& rope_config,
         // Use interleaved cache
         std::call_once(rope_cache_flag_interleaved, [&]() {
             rope_cache_interleaved.used =
-                is_cuda ? rope_config.style == RopeStyle::Base || rope_config.style == RopeStyle::Yarn :
+                is_cuda ? rope_config.style == RopeStyle::Base || rope_config.style == RopeStyle::Mrope
+                              || rope_config.style == RopeStyle::Yarn :
                           rope_config.style == RopeStyle::Base;
             if (rope_cache_interleaved.used) {
                 rope_cache_interleaved.base = rope_config.base;
@@ -156,7 +158,8 @@ RopeCache getRopeCacheOnce(const RopeConfig& rope_config,
         // Use non-interleaved cache
         std::call_once(rope_cache_flag_non_interleaved, [&]() {
             rope_cache_non_interleaved.used =
-                is_cuda ? rope_config.style == RopeStyle::Base || rope_config.style == RopeStyle::Yarn :
+                is_cuda ? rope_config.style == RopeStyle::Base || rope_config.style == RopeStyle::Mrope
+                              || rope_config.style == RopeStyle::Yarn :
                           rope_config.style == RopeStyle::Base;
             if (rope_cache_non_interleaved.used) {
                 rope_cache_non_interleaved.base = rope_config.base;

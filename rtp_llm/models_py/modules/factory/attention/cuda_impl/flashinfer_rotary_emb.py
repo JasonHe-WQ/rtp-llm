@@ -15,6 +15,7 @@ class MhaRotaryEmbeddingOp(BaseRotaryEmbeddingOp):
         self,
         attn_config: AttentionConfigs,
         cos_sin_cache: torch.Tensor | None = None,
+        round_mrope_cache: bool | None = None,
     ) -> None:
         """
         Initialize MHA Rotary Embedding operator.
@@ -38,6 +39,8 @@ class MhaRotaryEmbeddingOp(BaseRotaryEmbeddingOp):
             max_position_embeddings=attn_config.max_seq_len
             + attn_config.gen_num_per_cycle
             + 1,
+            compute_dtype=attn_config.dtype,
+            round_mrope_cache=round_mrope_cache,
         )
         self.num_heads = attn_config.head_num
         self.num_kv_heads = attn_config.kv_head_num

@@ -6,7 +6,7 @@ from librtp_compute_ops.rtp_llm_ops import *
 from rtp_llm.models_py.utils.arch import is_cuda
 
 if is_cuda():
-    logging.info("Use rtp_kernel FusedRopeKVCacheOp on CUDA device.")
+    logging.info("Use open-source FlashInfer RoPE/KV-cache ops on CUDA device.")
 
     from .fused_rope_kvcache_op import (
         FusedRopeKVCacheDecodeOp,

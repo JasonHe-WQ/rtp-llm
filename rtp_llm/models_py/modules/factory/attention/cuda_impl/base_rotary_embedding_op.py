@@ -4,7 +4,9 @@ This module provides the abstract base class for implementing RoPE (Rotary Posit
 operations with FlashInfer. It includes common functionality for both MHA and MLA implementations.
 """
 
+import logging
 import math
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Optional, Tuple
 
@@ -13,7 +15,20 @@ import flashinfer.rope as rope
 import torch
 from flashinfer import get_batch_indices_positions, get_seq_lens
 
-from rtp_llm.ops import RopeConfig, get_rope_cache_once
+from rtp_llm.ops import RopeConfig, RopeStyle, get_rope_cache_once
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.environ.get(name, "1" if default else "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+_BF16_ROPE_CACHE_ROUND = _env_flag("RTP_LLM_BF16_ROPE_CACHE_ROUND")
+logging.getLogger(__name__).info(
+    "RTP_LLM_BF16_ROPE_CACHE_ROUND=%d", _BF16_ROPE_CACHE_ROUND
+)
 
 
 class BaseRotaryEmbeddingOp(ABC):
@@ -31,6 +46,8 @@ class BaseRotaryEmbeddingOp(ABC):
         is_neox_style: bool,
         rope_config: Optional[RopeConfig] = None,
         max_position_embeddings: int = 32768,
+        compute_dtype: torch.dtype | None = None,
+        round_mrope_cache: bool | None = None,
     ) -> None:
         """
         Args:
@@ -47,12 +64,18 @@ class BaseRotaryEmbeddingOp(ABC):
                           Only specific models like GPT-NeoX use True.
             rope_config: RoPE configuration for auto-generating cos_sin_cache if not provided (optional)
             max_position_embeddings: Maximum position embeddings for auto-generating cache
+            compute_dtype: Attention dtype used for model-specific cache rounding
+            round_mrope_cache: Override the BF16 M-RoPE cache rounding experiment flag
         """
         super().__init__()
         self.head_size = head_size
         self.is_neox_style = is_neox_style
         self.token_per_block = token_per_block
         self.rope_config = rope_config
+        self.compute_dtype = compute_dtype
+        self.round_mrope_cache = (
+            _BF16_ROPE_CACHE_ROUND if round_mrope_cache is None else round_mrope_cache
+        )
 
         # Try to get cos_sin_cache from C++ RopeCache if not provided
         if cos_sin_cache is None and rope_config is not None:
@@ -64,6 +87,16 @@ class BaseRotaryEmbeddingOp(ABC):
                     rope_config, max_position_embeddings, is_cuda=True, interleave=False
                 )
                 self.cos_sin_cache = rope_cache.data
+                if (
+                    rope_config.style == RopeStyle.Mrope
+                    and compute_dtype == torch.bfloat16
+                    and self.round_mrope_cache
+                ):
+                    # FlashInfer's cached-RoPE ABI requires float32, while the
+                    # Qwen3-Omni reference rounds cos/sin to the model dtype.
+                    self.cos_sin_cache = self.cos_sin_cache.to(torch.bfloat16).to(
+                        torch.float32
+                    )
             except Exception:
                 # If get_rope_cache_once fails, fallback to dynamic computation in _apply_rope
                 self.cos_sin_cache = None

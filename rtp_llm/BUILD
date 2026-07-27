@@ -541,6 +541,24 @@ py_library(
     ]
 )
 
+py_binary(
+    name = "start_server",
+    srcs = ["start_server.py"],
+    main = "start_server.py",
+    data = [
+        "//:rtp_compute_ops",
+        "//:th_transformer",
+        "//:th_transformer_config",
+    ],
+    deps = [":rtp_llm_lib"],
+)
+
+sh_binary(
+    name = "start_server_cuda12_8",
+    srcs = ["start_server_cuda12_8.sh"],
+    data = [":start_server"],
+)
+
 py_library(
     name = "rtp_llm_package_libs",
     deps = [

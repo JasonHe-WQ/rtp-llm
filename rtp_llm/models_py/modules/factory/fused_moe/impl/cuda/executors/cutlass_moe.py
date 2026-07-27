@@ -1,10 +1,14 @@
+import logging
 from math import prod
 from typing import Any, Callable, Dict, Optional
 
 import torch
-from rtp_kernel.fp8_group_gemm import (
-    get_cutlass_batched_moe_mm_data,
-)
+
+try:
+    from rtp_kernel.fp8_group_gemm import get_cutlass_batched_moe_mm_data
+except ImportError as e:
+    logging.warning(f"rtp_kernel.fp8_group_gemm not available: {e}")
+    get_cutlass_batched_moe_mm_data = None
 
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
     cutlass_moe_mm_fp8_scaled,
